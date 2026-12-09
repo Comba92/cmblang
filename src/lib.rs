@@ -1,13 +1,13 @@
 pub mod ast;
 mod checker;
-// pub mod emitter;
 mod intern;
 pub mod lexer;
 pub mod parser;
+// pub mod emitter;
+// mod lower;
 
 pub use ast::*;
 pub use checker::*;
-// pub use emitter::*;
 pub use lexer::*;
 pub use parser::*;
 

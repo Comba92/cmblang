@@ -1,4 +1,4 @@
-use crate::{TypeErrorKind::TypeAlreadyDeclared, intern::*, *};
+use crate::{intern::*, *};
 use std::collections::{HashMap, HashSet};
 
 // https://www.reddit.com/r/ProgrammingLanguages/comments/v5zwlw/resources_for_building_a_typechecker/
@@ -92,6 +92,7 @@ pub struct StructInfo {
 
 #[derive(Debug, Clone)]
 pub struct FuncInfo {
+    pub name: IdentId,
     pub generics: List<IdentId>,
     pub params: List<TypeId>,
     pub ret: TypeId,
@@ -102,7 +103,7 @@ const VOID_ID: TypeId = TypeId(0);
 const BOOL_ID: TypeId = TypeId(1);
 const INT_ID: TypeId = TypeId(2);
 const FLOAT_ID: TypeId = TypeId(3);
-const HOLE_ID: TypeId = TypeId(4);
+// const HOLE_ID: TypeId = TypeId(4);
 
 const PRIMITIVES: &[(Type, TypeId)] = &[
     (Type::Void, VOID_ID),
@@ -176,8 +177,8 @@ pub struct Typechecker {
     pub funcs: HashMap<TypeId, FuncInfo>,
     pub structs: HashMap<IdentId, StructInfo>,
 
-    pub funcs_instances: Vec<FuncInfo>, // todo: make these another kind of struct
-    pub structs_instances: Vec<StructInfo>, // todo: make these another kind of struct
+    pub funcs_instances: HashMap<TypeId, FuncInfo>, // todo: make these another kind of struct
+    pub structs_instances: HashMap<TypeId, StructInfo>, // todo: make these another kind of struct
 
     pub types: Interner<Type>,
     substs: Unification,
@@ -185,8 +186,7 @@ pub struct Typechecker {
     loop_depth: u32,
     func_ret: Option<TypeId>,
 
-    untyped_vars: Vec<(StmtId, TypeId)>,
-    pub stmts_types: HashMap<StmtId, TypeId>, // TODO: temporary solution
+    pub expr_types: HashMap<ExprId, TypeId>, // TODO: temporary solution
 
     pub errors: Vec<TypeError>,
 }
@@ -214,8 +214,7 @@ impl Default for Typechecker {
             loop_depth: 0,
             func_ret: None,
 
-            untyped_vars: vec![],
-            stmts_types: Default::default(),
+            expr_types: Default::default(),
 
             errors: vec![],
         }
@@ -411,7 +410,6 @@ impl Typechecker {
             annot_ty_id
         } else {
             let ty = self.infer(env, ast, var.rhs)?;
-            self.untyped_vars.push((stmt_id, ty));
             ty
         };
 
@@ -519,6 +517,7 @@ impl Typechecker {
                 self.funcs.insert(
                     ty_id,
                     FuncInfo {
+                        name: content.name,
                         generics: content.generics.clone(),
                         params: params.into(),
                         ret,
@@ -618,7 +617,7 @@ impl Typechecker {
                 Err(tyerr(TypeErrorKind::InvalidControlStmtInBlock, span))?
             }
 
-            Stmt::Expr(_) => Err(tyerr(TypeErrorKind::InvalidStmtInGlobal, span))?,
+            Stmt::Expr(_) | Stmt::Return(_) => Err(tyerr(TypeErrorKind::InvalidStmtInGlobal, span))?,
         }
 
         Ok(())
@@ -632,31 +631,41 @@ impl Typechecker {
         ast: &Ast,
         block: &Block,
     ) -> TypeResult<TypeId> {
-        // iter over all except the last
-        // this is important because otherwise we would add two different type variables for the last expression and incurr in a type error
-        for stmt_id in block.list.iter().rev().skip(1).rev().copied() {
+        for stmt_id in block.list.iter().copied() {
             let (stmt, span) = ast.get_stmt_n_span(stmt_id);
             match stmt {
                 Stmt::VarDecl(content) => self.var_decl(env, ast, content, stmt_id, *span)?,
-
-                Stmt::Expr(expr_id) => {
-                    let (expr, _) = ast.get_expr_n_span(*expr_id);
-
-                    match expr {
-                        Expr::Return(expr_id) => match &self.func_ret {
-                            None => {
-                                // this block isn't inside a function but is doing a return
-                                return Err(tyerr(TypeErrorKind::InvalidControlStmtInBlock, span));
-                            }
-                            Some(current_func_ret) => {
-                                // all return statements should have the same type as the function's.
-                                self.check(env, ast, *expr_id, *current_func_ret)?;
-                            }
-                        },
-
-                        _ => _ = self.infer(env, ast, *expr_id)?,
+                Stmt::Return(expr_id) => {
+                    match &self.func_ret {
+                        None => {
+                            // this block isn't inside a function but is doing a return
+                            return Err(tyerr(TypeErrorKind::InvalidControlStmtInBlock, span));
+                        }
+                        Some(current_func_ret) => {
+                            // all return statements should have the same type as the function's.
+                            self.check(env, ast, *expr_id, *current_func_ret)?;
+                        }
                     }
                 }
+
+                    // let (expr, _) = ast.get_expr_n_span(*expr_id);
+
+                    // let ty = match expr {
+                    //     Expr::Return(expr_id) => match &self.func_ret {
+                    //         None => {
+                    //             // this block isn't inside a function but is doing a return
+                    //             return Err(tyerr(TypeErrorKind::InvalidControlStmtInBlock, span));
+                    //         }
+                    //         Some(current_func_ret) => {
+                    //             // all return statements should have the same type as the function's.
+                    //             self.check(env, ast, *expr_id, *current_func_ret)?
+                    //         }
+                    //     },
+
+                    //     _ => self.infer(env, ast, *expr_id)?,
+                    // };
+
+                Stmt::Expr(expr_id) => _ = self.infer(env, ast, *expr_id)?,
 
                 Stmt::Break | Stmt::Continue => {
                     if self.loop_depth == 0 {
@@ -674,7 +683,7 @@ impl Typechecker {
         // if block has no elements, its just void
 
         let mut ret_ty = None;
-        if let Some(last_id) = block.list.last() {
+        if let Some(last_id) = &block.last {
             let (stmt, span) = ast.get_stmt_n_span(*last_id);
 
             match stmt {
@@ -701,27 +710,23 @@ impl Typechecker {
                                     self.var_decl(env, ast, content, *last_id, *span)?
                                 }
 
-                                Stmt::Expr(expr_id) => {
-                                    let (expr, _) = ast.get_expr_n_span(*expr_id);
-
-                                    match expr {
-                                        Expr::Return(expr_id) => match &self.func_ret {
-                                            None => {
-                                                // this block isn't inside a function but is doing a return
-                                                return Err(tyerr(
-                                                    TypeErrorKind::InvalidControlStmtInBlock,
-                                                    span,
-                                                ));
-                                            }
-                                            Some(current_func_ret) => {
-                                                // all return statements should have the same type as the function's.
-                                                self.check(env, ast, *expr_id, *current_func_ret)?;
-                                            }
-                                        },
-
-                                        _ => _ = self.infer(env, ast, *expr_id)?,
+                                Stmt::Return(expr_id) => {
+                                    match &self.func_ret {
+                                        None => {
+                                            // this block isn't inside a function but is doing a return
+                                            return Err(tyerr(
+                                                TypeErrorKind::InvalidControlStmtInBlock,
+                                                span,
+                                            ));
+                                        }
+                                        Some(current_func_ret) => {
+                                            // all return statements should have the same type as the function's.
+                                            self.check(env, ast, *expr_id, *current_func_ret)?;
+                                        }
                                     }
                                 }
+
+                                Stmt::Expr(expr_id) => _ = self.infer(env, ast, *expr_id)?,
 
                                 Stmt::Break | Stmt::Continue => {
                                     if self.loop_depth == 0 {
@@ -745,9 +750,9 @@ impl Typechecker {
         Ok(ret_ty.unwrap_or(VOID_ID))
     }
 
-    fn infer(&mut self, env: &mut Environment, ast: &Ast, expr: ExprId) -> TypeResult<TypeId> {
-        let (expr, span) = ast.get_expr_n_span(expr);
-        let id = match expr {
+    fn infer(&mut self, env: &mut Environment, ast: &Ast, expr_id: ExprId) -> TypeResult<TypeId> {
+        let (expr, span) = ast.get_expr_n_span(expr_id);
+        let res_ty_id = match expr {
             Expr::Empty => VOID_ID,
             Expr::BoolLiteral(_) => BOOL_ID,
             Expr::IntLiteral(_) => INT_ID,
@@ -768,8 +773,6 @@ impl Typechecker {
                     _ => self.ty_instantiate(env, ty, &mut HashMap::new()),
                 }
             }
-
-            Expr::Return(id) => self.infer(env, ast, *id)?,
 
             // TODO: right now, no way to check if operand amits the operation between types
             Expr::Unary { op, rhs } => self.infer(env, ast, *rhs)?,
@@ -898,7 +901,9 @@ impl Typechecker {
             Expr::Block(block) => env.with_var_scope(|env| self.infer_block(env, ast, block))?,
         };
 
-        Ok(id)
+        self.expr_types.insert(expr_id, res_ty_id);
+
+        Ok(res_ty_id)
     }
 
     // TODO: might need to add an erorr variant util so we know which kind of type mismatch weve vot
@@ -1063,6 +1068,7 @@ impl Typechecker {
         self.substs.0[type_var as usize] = ty;
     }
 
+    // use for zonking
     fn ty_solve(&self, ty: TypeId) -> TypeId {
         let ty = self.ty_normalize(ty);
         match self.get_type(ty) {
@@ -1236,15 +1242,22 @@ pub fn typecheck(ast: &mut Ast) -> Typechecker {
     }
 
     // zonking
-    for (stmt_id, ty_id) in &tc.untyped_vars {
-        let annot = type_to_annotation(tc.ty_solve(*ty_id), &tc, ast);
-
-        let Stmt::VarDecl(content) = ast.get_stmt_mut(*stmt_id) else {
-            unreachable!()
-        };
-
-        content.ty = Some(annot);
+    let mut zonked = HashMap::new();
+    for (expr_id, ty_id) in &tc.expr_types {
+        zonked.insert(*expr_id, tc.ty_solve(*ty_id));
     }
+    tc.expr_types = zonked;
+
+    // for (stmt_id, ty_id) in &tc.untyped_vars {
+    //     let annot = type_to_annotation(tc.ty_solve(*ty_id), &tc, ast);
+
+    //     let Stmt::VarDecl(content) = ast.get_stmt_mut(*stmt_id) else {
+    //         unreachable!()
+    //     };
+
+    //     content.ty = Some(annot);
+    // }
+
 
     //     for stmt_id in (0..ast.stmts.len()).map(|i| StmtId(i as Id)) {
     //         match ast.get_stmt(stmt_id) {
@@ -1270,7 +1283,7 @@ pub fn typecheck(ast: &mut Ast) -> Typechecker {
                 let info = tc.funcs.get(&id).unwrap().clone();
                 debug_assert_eq!(params.len(), info.params.len());
                 if info.generics.is_empty() {
-                    tc.funcs_instances.push(info);
+                    tc.funcs_instances.insert(id, info);
                     continue;
                 }
 
@@ -1285,7 +1298,7 @@ pub fn typecheck(ast: &mut Ast) -> Typechecker {
                     .collect();
 
                 let mut body = Vec::new();
-                for stmt_id in &info.body.list {
+                for stmt_id in info.body.iter_all() {
                     match ast.get_stmt(*stmt_id) {
                         Stmt::VarDecl(content) => {
                             let annot_id =
@@ -1320,10 +1333,10 @@ pub fn typecheck(ast: &mut Ast) -> Typechecker {
                 }
 
                 let instance = FuncInfo {
-                    body: Block { list: body.into() },
+                    body: Block { list: body.into(), last: info.body.last },
                     ..info
                 };
-                tc.funcs_instances.push(instance);
+                tc.funcs_instances.insert(id, instance);
             }
 
             _ => {}
@@ -1331,14 +1344,14 @@ pub fn typecheck(ast: &mut Ast) -> Typechecker {
     }
 
     // structs monomorphization
-    for id in 0..tc.types.len() {
-        match tc.get_type(TypeId(id as Id)) {
+    for id in (0..tc.types.len()).map(|i| TypeId(i as Id)) {
+        match tc.get_type(id) {
             Type::UserDef { name, args } => {
                 if let Some(info) = tc.structs.get(&name) {
                     debug_assert_eq!(args.len(), info.generics.len());
 
                     if info.generics.is_empty() {
-                        tc.structs_instances.push(info.clone());
+                        tc.structs_instances.insert(id, info.clone());
                         continue;
                     }
 
@@ -1361,7 +1374,7 @@ pub fn typecheck(ast: &mut Ast) -> Typechecker {
                         fields: concrete_fields,
                     };
 
-                    tc.structs_instances.push(instance);
+                    tc.structs_instances.insert(id, instance);
                 }
             }
             _ => {}

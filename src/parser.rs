@@ -6,7 +6,7 @@ use crate::*;
 // https://thunderseethe.dev/posts/parser-base/
 
 pub type Id = u32;
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExprId(pub Id);
 #[derive(Debug, Clone, Copy)]
 pub struct StmtId(pub Id);
@@ -23,6 +23,12 @@ pub struct Block {
     // pub start: StmtId,
     // pub end: StmtId,
     pub list: List<StmtId>,
+    pub last: Option<StmtId>,
+}
+impl Block {
+    pub fn iter_all(&self) -> impl Iterator<Item = &StmtId> {
+        self.list.iter().chain(&self.last)
+    }
 }
 
 // TODO: expressions are not added in order. no way to do superflat opt right now
@@ -37,7 +43,6 @@ pub enum Expr {
     StructLiteral(IdentId, List<(IdentId, ExprId)>),
 
     Variable(IdentId),
-    Return(ExprId),
     // Break,
     // Continue,
     Grouping(ExprId),
@@ -50,6 +55,8 @@ pub enum Expr {
         lhs: ExprId,
         rhs: ExprId,
     },
+
+    // TODO: ternary and if else are basically the same thing
     Ternary {
         cond: ExprId,
         first: ExprId,
@@ -63,6 +70,8 @@ pub enum Expr {
         first: ExprId,
         second: Option<ExprId>,
     },
+
+    // TODO: should be a statement
     While {
         cond: ExprId,
         code: ExprId,
@@ -137,6 +146,7 @@ pub enum Stmt {
     FuncDecl(FuncContent),
     StructDecl(StructContent),
     Expr(ExprId),
+    Return(ExprId),
     Break,
     Continue,
 }
@@ -653,8 +663,9 @@ impl Parser {
             return Err(err_tok(ParseErrorKind::UnclosedBlock, start_tok));
         }
 
+        let last = list.pop();
         // let end = StmtId(self.stmts.len() as Id);
-        Ok(Block { list: list.into() })
+        Ok(Block { list: list.into(), last })
     }
 
     fn parse_expr_block<S: Into<String>, M: FnOnce() -> S>(
@@ -707,8 +718,7 @@ impl Parser {
                     self.parse_expr(c, 0)?
                 };
 
-                let ret = self.add_expr(Expr::Return(expr), c, start);
-                self.add_stmt(Stmt::Expr(ret), c, start)
+                self.add_stmt(Stmt::Return(expr), c, start)
             }
 
             TokenKind::Continue => self.add_stmt(Stmt::Continue, c, start),

@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use crate::*;
 use intern::*;
 
+// TODO: spanned is retarded get rid of it
 pub struct Ast {
     pub lex: Lexer,
     pub idents: StringInterner,
@@ -8,6 +10,34 @@ pub struct Ast {
     pub stmts: Vec<Spanned<Stmt>>,
     pub annots: Vec<Spanned<TyAnnot>>,
     pub global_stmts: Vec<StmtId>,
+}
+
+pub struct TypedAst {
+    pub ast: Ast,
+    pub types: Interner<Type>,
+    pub funcs_instances: HashMap<TypeId, FuncInfo>,
+    pub structs_instances: HashMap<TypeId, StructInfo>,
+    pub expr_types: HashMap<ExprId, TypeId>,
+}
+impl TypedAst {
+    pub fn new(ast: Ast, tc: Typechecker) -> Self {
+        Self {
+            ast,
+            types: tc.types,
+            funcs_instances: tc.funcs_instances,
+            structs_instances: tc.structs_instances,
+            expr_types: tc.expr_types,
+        }
+    }
+
+    pub fn get_type(&self, ty: TypeId) -> &Type {
+        self.types.get(ty.0)
+    }
+
+    pub fn get_expr_type(&self, expr: ExprId) -> &Type {
+        let ty_id = self.expr_types.get(&expr).unwrap();
+        self.get_type(*ty_id)
+    }
 }
 
 impl Ast {
