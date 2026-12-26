@@ -16,12 +16,16 @@ fn main() {
         out += "\n";
     }
 
-    let mut ast = Ast::new(lex, parser);
+    let mut ast = parser.ast;
     let checker = typecheck(&mut ast);
 
     for err in &checker.errors {
-        out += &render_err(&ast.lex, &err.0, err.1, ErrSource::Checker);
+        out += &render_err(&lex, &err.0, err.1, ErrSource::Checker);
         out += "\n";
+    }
+
+    if checker.errors.is_empty() {
+        out += "All good!\n";
     }
 
     io::stdout().lock().write_all(out.as_bytes()).unwrap();

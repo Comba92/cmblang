@@ -4,12 +4,13 @@ mod intern;
 pub mod lexer;
 pub mod parser;
 // pub mod emitter;
-// mod lower;
+// pub mod lower;
 
 pub use ast::*;
 pub use checker::*;
 pub use lexer::*;
 pub use parser::*;
+// pub use lower::*;
 
 fn has_duplicates<A, B, M>(list: &[A], map: M) -> bool
 where
@@ -26,6 +27,10 @@ pub struct Span {
     pub end: u32,
 }
 impl Span {
+    pub fn empty() -> Self {
+        Span { start: 0, end: 0 }
+    }
+
     pub fn len(&self) -> u32 {
         self.end - self.start
     }

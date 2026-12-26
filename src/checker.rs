@@ -99,7 +99,7 @@ pub struct FuncInfo {
     pub body: Block,
 }
 
-const VOID_ID: TypeId = TypeId(0);
+pub const VOID_ID: TypeId = TypeId(0);
 const BOOL_ID: TypeId = TypeId(1);
 const INT_ID: TypeId = TypeId(2);
 const FLOAT_ID: TypeId = TypeId(3);
@@ -270,7 +270,7 @@ fn type_to_annotation(ty_id: TypeId, tc: &Typechecker, ast: &mut Ast) -> TyAnnot
         },
     };
 
-    ast.add_ty_annot(annot)
+    ast.add_ty_annot(annot, Span::empty())
 }
 
 impl Typechecker {
@@ -399,18 +399,31 @@ impl Typechecker {
         env: &mut Environment,
         ast: &Ast,
         var: &VarContent,
-        stmt_id: StmtId,
         span: Span,
     ) -> TypeResult<()> {
-        let final_ty = if let Some(ty_annot) = var.ty {
-            let annot_ty_id = self.add_type_from_annotation(env, ast, ty_annot)?;
-            self.check(env, ast, var.rhs, annot_ty_id)
-                .map_err(|e| tyerr(TypeErrorKind::WrongAnnotation { cause: Box::new(e) }, &span))?;
+        // let final_ty = if let Some(ty_annot) = var.ty {
+        //     let annot_ty_id = self.add_type_from_annotation(env, ast, ty_annot)?;
+        //     self.check(env, ast, var.rhs, annot_ty_id)
+        //         .map_err(|e| tyerr(TypeErrorKind::WrongAnnotation { cause: Box::new(e) }, &span))?;
 
-            annot_ty_id
-        } else {
-            let ty = self.infer(env, ast, var.rhs)?;
-            ty
+        //     annot_ty_id
+        // } else {
+        //     let ty = self.infer(env, ast, var.rhs)?;
+        //     ty
+        // };
+
+        let final_ty = match (var.ty, var.rhs) {
+            (Some(annot), Some(rhs)) => {
+                let annot_ty_id = self.add_type_from_annotation(env, ast, annot)?;
+                self.check(env, ast, rhs, annot_ty_id)
+                    .map_err(|e| tyerr(TypeErrorKind::WrongAnnotation { cause: Box::new(e) }, &span))?;
+
+                annot_ty_id
+            }
+
+            (Some(annot), None) => self.add_type_from_annotation(env, ast, annot)?,
+            (None, Some(rhs)) => self.infer(env, ast, rhs)?,
+            (None, None) => self.add_unknown_ty(env),
         };
 
         env.bind_var(var.name, final_ty, span)?;
@@ -421,14 +434,14 @@ impl Typechecker {
         &mut self,
         _env: &mut Environment,
         ast: &Ast,
-        stmt_id: StmtId,
+        stmt_id: TopStmtId,
     ) -> TypeResult<()> {
         // this pass only collects the structs names and arguments
         // a struct can reference another struct which might be not yet declared
 
-        let (stmt, span) = ast.get_stmt_n_span(stmt_id);
+        let (stmt, span) = ast.get_top_stmt_n_span(stmt_id);
         match stmt {
-            Stmt::StructDecl(content) => {
+            TopStmt::StructDecl(content) => {
                 if self.structs.contains_key(&content.name) {
                     return Err(tyerr(
                         TypeErrorKind::TypeAlreadyDeclared(content.name),
@@ -463,11 +476,11 @@ impl Typechecker {
         &mut self,
         env: &mut Environment,
         ast: &Ast,
-        stmt_id: StmtId,
+        stmt_id: TopStmtId,
     ) -> TypeResult<()> {
-        let (stmt, span) = ast.get_stmt_n_span(stmt_id);
+        let (stmt, span) = ast.get_top_stmt_n_span(stmt_id);
         match stmt {
-            Stmt::FuncDecl(content) => {
+            TopStmt::FuncDecl(content) => {
                 if env.lookup_global_var(content.name).is_some() {
                     return Err(tyerr(TypeErrorKind::VarAlreadyDeclared(content.name), span));
                 }
@@ -529,7 +542,7 @@ impl Typechecker {
                 env.bind_var(content.name, ty_id, *span)?;
             }
 
-            Stmt::StructDecl(content) => {
+            TopStmt::StructDecl(content) => {
                 if has_duplicates(&content.fields, |f| f.0) {
                     return Err(tyerr(
                         TypeErrorKind::DuplicateFieldsInStruct(content.name),
@@ -563,6 +576,7 @@ impl Typechecker {
 
                 info.fields = fields?.into();
             }
+
             _ => {}
         }
 
@@ -573,13 +587,13 @@ impl Typechecker {
         &mut self,
         env: &mut Environment,
         ast: &Ast,
-        stmt_id: StmtId,
+        stmt_id: TopStmtId,
     ) -> TypeResult<()> {
-        let (stmt, span) = ast.get_stmt_n_span(stmt_id);
+        let (stmt, span) = ast.get_top_stmt_n_span(stmt_id);
         match stmt {
-            Stmt::VarDecl(content) => self.var_decl(env, ast, content, stmt_id, *span)?,
+            TopStmt::VarDecl(content) => self.var_decl(env, ast, content, *span)?,
 
-            Stmt::FuncDecl(content) => {
+            TopStmt::FuncDecl(content) => {
                 let ty_id = env
                     .lookup_global_var(content.name)
                     .ok_or_else(|| tyerr(TypeErrorKind::UndeclaredVar(content.name), span))?;
@@ -612,12 +626,7 @@ impl Typechecker {
                 ret_actual?;
             }
 
-            Stmt::StructDecl(_) => {} // Do nothing, already done in previous pass
-            Stmt::Continue | Stmt::Break => {
-                Err(tyerr(TypeErrorKind::InvalidControlStmtInBlock, span))?
-            }
-
-            Stmt::Expr(_) | Stmt::Return(_) => Err(tyerr(TypeErrorKind::InvalidStmtInGlobal, span))?,
+            TopStmt::StructDecl(_) => {} // Do nothing, already done in previous pass
         }
 
         Ok(())
@@ -631,10 +640,10 @@ impl Typechecker {
         ast: &Ast,
         block: &Block,
     ) -> TypeResult<TypeId> {
-        for stmt_id in block.list.iter().copied() {
+        for stmt_id in block.iter_skip_last().copied() {
             let (stmt, span) = ast.get_stmt_n_span(stmt_id);
             match stmt {
-                Stmt::VarDecl(content) => self.var_decl(env, ast, content, stmt_id, *span)?,
+                Stmt::VarDecl(content) => self.var_decl(env, ast, content, *span)?,
                 Stmt::Return(expr_id) => {
                     match &self.func_ret {
                         None => {
@@ -672,18 +681,16 @@ impl Typechecker {
                         Err(tyerr(TypeErrorKind::InvalidControlStmtInBlock, span))?
                     }
                 }
-
-                Stmt::FuncDecl(_) | Stmt::StructDecl(_) => {
-                    Err(tyerr(TypeErrorKind::InvalidStmtInBlock, span))?
-                }
             };
         }
 
         // check last expression
         // if block has no elements, its just void
+        //
+        // TODO: REFACTOR because it doesnt make sense
 
         let mut ret_ty = None;
-        if let Some(last_id) = &block.last {
+        if let Some(last_id) = block.iter().last() {
             let (stmt, span) = ast.get_stmt_n_span(*last_id);
 
             match stmt {
@@ -698,6 +705,18 @@ impl Typechecker {
                     }
                     None => ret_ty = Some(self.infer(env, ast, *expr_id)?),
                 },
+                Stmt::Return(expr_id) => {
+                    match &self.func_ret {
+                        None => {
+                            // this block isn't inside a function but is doing a return
+                            return Err(tyerr(TypeErrorKind::InvalidControlStmtInBlock, span));
+                        }
+                        Some(current_func_ret) => {
+                            // all return statements should have the same type as the function's.
+                            self.check(env, ast, *expr_id, *current_func_ret)?;
+                        }
+                    }
+                }
 
                 _ => {
                     if let Some(current_func_ret) = &self.func_ret {
@@ -707,7 +726,7 @@ impl Typechecker {
                         } else {
                             match stmt {
                                 Stmt::VarDecl(content) => {
-                                    self.var_decl(env, ast, content, *last_id, *span)?
+                                    self.var_decl(env, ast, content, *span)?
                                 }
 
                                 Stmt::Return(expr_id) => {
@@ -732,10 +751,6 @@ impl Typechecker {
                                     if self.loop_depth == 0 {
                                         Err(tyerr(TypeErrorKind::InvalidControlStmtInBlock, span))?
                                     }
-                                }
-
-                                Stmt::FuncDecl(_) | Stmt::StructDecl(_) => {
-                                    Err(tyerr(TypeErrorKind::InvalidStmtInBlock, span))?
                                 }
                             };
                         }
@@ -772,6 +787,19 @@ impl Typechecker {
                     Type::Generic(_) => ty,
                     _ => self.ty_instantiate(env, ty, &mut HashMap::new()),
                 }
+            }
+
+            Expr::Assign { lhs, rhs } => {
+                if !ast.get_expr(*lhs).is_assignable() {
+                    return Err(tyerr(
+                        TypeErrorKind::ValueNotAssignable,
+                        span,
+                    ));
+                }
+
+                let lhs_ty = self.infer(env, ast, *lhs)?;
+                self.check(env, ast, *rhs, lhs_ty)?;
+                VOID_ID
             }
 
             // TODO: right now, no way to check if operand amits the operation between types
@@ -1192,10 +1220,24 @@ impl Typechecker {
             }
             Type::UserDef { args, .. } => args.iter().any(|a| self.ty_is_generic(*a)),
 
-            Type::Unknown(_) | Type::Generic(_) => true,
+            Type::Unknown(_) => { panic!("type is unknown!! for typeId: {ty:?}") }
+            Type::Generic(_) => true,
 
             Type::Void | Type::Bool | Type::Int | Type::Float => false,
         }
+    }
+
+    fn expr_monomorphize(&mut self, env: &mut Environment, expr_id: ExprId, ast: &mut Ast, substs: &mut HashMap<IdentId, TypeId>) -> ExprId {
+        // TODO: we have to clone the expression because we are keeping the annotated ast as an map between ExprId -> TypeId
+        let expr = ast.get_expr(expr_id).clone();
+        let expr_id = ast.add_expr(expr, Span::empty());
+
+        let ty_id = self.infer(env, ast, expr_id).expect("this shouldn't fail after typechecking");
+        let ty_instance_id = self.ty_instantiate(env, ty_id, substs);
+
+        self.expr_types.insert(expr_id, ty_instance_id);
+
+        expr_id
     }
 }
 
@@ -1204,27 +1246,27 @@ pub fn typecheck(ast: &mut Ast) -> Typechecker {
     let mut env = Environment::default();
 
     // first pass: gather userdefs names and arguments only
-    for stmt in &ast.global_stmts {
-        if let Err(e) = tc.first_userdefs_pass(&mut env, ast, *stmt) {
+    for stmt in ast.iter_top_stmts_ids() {
+        if let Err(e) = tc.first_userdefs_pass(&mut env, ast, stmt) {
             tc.report_error(e);
         }
     }
 
     // second pass: gather top level symbols (struct fields and function signatures)
-    for stmt in &ast.global_stmts {
-        if let Err(e) = tc.second_decl_pass(&mut env, ast, *stmt) {
+    for stmt in ast.iter_top_stmts_ids() {
+        if let Err(e) = tc.second_decl_pass(&mut env, ast, stmt) {
             tc.report_error(e);
         }
     }
 
     // third pass, global variables and scan function bodies
-    for stmt in &ast.global_stmts {
-        if let Err(e) = tc.third_global_pass(&mut env, ast, *stmt) {
+    for stmt in ast.iter_top_stmts_ids() {
+        if let Err(e) = tc.third_global_pass(&mut env, ast, stmt) {
             tc.report_error(e);
         }
     }
 
-    // TODO: check for any unresolved type
+    // TODO: check for any unresolved does not take count of spans
     if tc
         .substs
         .0
@@ -1233,7 +1275,7 @@ pub fn typecheck(ast: &mut Ast) -> Typechecker {
     {
         tc.report_error(tyerr(
             TypeErrorKind::UnresolvedType,
-            &Span { start: 0, end: 0 },
+            &Span::empty(),
         ));
     }
 
@@ -1246,27 +1288,9 @@ pub fn typecheck(ast: &mut Ast) -> Typechecker {
     for (expr_id, ty_id) in &tc.expr_types {
         zonked.insert(*expr_id, tc.ty_solve(*ty_id));
     }
+    debug_assert!(!zonked.values().any(|v| matches!(tc.get_type(*v), Type::Unknown(_))));
     tc.expr_types = zonked;
 
-    // for (stmt_id, ty_id) in &tc.untyped_vars {
-    //     let annot = type_to_annotation(tc.ty_solve(*ty_id), &tc, ast);
-
-    //     let Stmt::VarDecl(content) = ast.get_stmt_mut(*stmt_id) else {
-    //         unreachable!()
-    //     };
-
-    //     content.ty = Some(annot);
-    // }
-
-
-    //     for stmt_id in (0..ast.stmts.len()).map(|i| StmtId(i as Id)) {
-    //         match ast.get_stmt(stmt_id) {
-    //             Stmt::VarDecl(content) => {}
-    //             Stmt::Expr(expr) => {}
-    //
-    //             _ => {}
-    //         }
-    //     }
 
     // funcs monomorphization
     for id in (0..tc.types.len()).map(|i| TypeId(i as Id)) {
@@ -1274,20 +1298,25 @@ pub fn typecheck(ast: &mut Ast) -> Typechecker {
         match ty {
             Type::Func { params, ret } => {
                 let params = params.clone();
-                let ret = *ret;
+                let ret = ret.clone();
 
+                println!("Id: {:?} Ty: {:?}", id, ty);
+
+                // if functions is generic, we don't do anything (we can't monomorphize it)
                 if params.iter().any(|t| tc.ty_is_generic(*t)) || tc.ty_is_generic(ret) {
                     continue;
                 }
 
                 let info = tc.funcs.get(&id).unwrap().clone();
                 debug_assert_eq!(params.len(), info.params.len());
+
+                // this function is not generic (already instanced)
                 if info.generics.is_empty() {
                     tc.funcs_instances.insert(id, info);
                     continue;
                 }
 
-                let substs: HashMap<_, _> = info
+                let mut substs: HashMap<_, _> = info
                     .params
                     .iter()
                     .zip(params.iter())
@@ -1298,42 +1327,69 @@ pub fn typecheck(ast: &mut Ast) -> Typechecker {
                     .collect();
 
                 let mut body = Vec::new();
-                for stmt_id in info.body.iter_all() {
-                    match ast.get_stmt(*stmt_id) {
-                        Stmt::VarDecl(content) => {
-                            let annot_id =
-                                content.ty.expect("zoking should have already been done");
 
-                            match ast.get_annot(annot_id) {
-                                // if the type is named...
-                                TyAnnot::Type { name, .. } => {
-                                    // ... and it turns out its a generic ...
-                                    let new_stmt = if let Some(sub) = substs.get(name) {
-                                        let content = content.clone();
-                                        let annot = type_to_annotation(*sub, &tc, ast);
+                // we have to substitute any type annotation with the
+                for stmt_id in info.body.iter() {
+                    let new_stmt_id = match ast.get_stmt(*stmt_id) {
 
-                                        // ... make the substitution!
-                                        ast.add_stmt(Stmt::VarDecl(VarContent {
-                                            ty: Some(annot),
-                                            ..content
-                                        }))
-                                    } else {
-                                        *stmt_id
-                                    };
+                        // OLD retarded shit
+                        // Stmt::VarDecl(content) => {
+                        //     if let Some(annot_id) = content.ty
 
-                                    body.push(new_stmt);
-                                }
+                        //     match ast.get_annot(annot_id) {
+                        //         // if the type is named...
+                        //         TyAnnot::Type { name, .. } => {
+                        //             // ... and it turns out its a generic ...
+                        //             let new_stmt = if let Some(sub) = substs.get(name) {
+                        //                 let content = content.clone();
+                        //                 let annot = type_to_annotation(*sub, &tc, ast);
 
-                                _ => body.push(*stmt_id),
-                            }
+                        //                 // ... make the substitution!
+                        //                 ast.add_stmt(Stmt::VarDecl(VarContent {
+                        //                     ty: Some(annot),
+                        //                     ..content
+                        //                 }), Span::empty())
+                        //             } else {
+                        //                 *stmt_id
+                        //             };
+
+                        //             body.push(new_stmt);
+                        //         }
+
+                        //         _ => body.push(*stmt_id),
+                        //     }
+                        // }
+
+                        Stmt::Expr(expr_id) => {
+                            let new_expr = tc.expr_monomorphize(&mut env, *expr_id, ast, &mut substs);
+                            let new_stmt = ast.add_stmt(Stmt::Expr(new_expr), Span::empty());
+                            new_stmt
                         }
 
-                        _ => body.push(*stmt_id), // TODO: this makes statements not conescutive anymore, here a new statements should be cloned and added again
-                    }
+                        Stmt::Return(expr_id) => {
+                            let new_expr = tc.expr_monomorphize(&mut env, *expr_id, ast, &mut substs);
+                            let new_stmt = ast.add_stmt(Stmt::Expr(new_expr), Span::empty());
+                            new_stmt
+                        }
+
+                        Stmt::VarDecl(content) => {
+                            if let Some(expr_id) = &content.rhs {
+                                let new_expr = tc.expr_monomorphize(&mut env, *expr_id, ast, &mut substs);
+                                let new_stmt = ast.add_stmt(Stmt::Expr(new_expr), Span::empty());
+                                new_stmt
+                            } else {
+                                *stmt_id
+                            }
+                        },
+
+                        _ => *stmt_id, // TODO: this makes statements not conescutive anymore, here a new statements should be cloned and added again
+                    };
+
+                    body.push(new_stmt_id);
                 }
 
                 let instance = FuncInfo {
-                    body: Block { list: body.into(), last: info.body.last },
+                    body: Block { list: body.into(), ret: info.body.ret },
                     ..info
                 };
                 tc.funcs_instances.insert(id, instance);
@@ -1350,6 +1406,7 @@ pub fn typecheck(ast: &mut Ast) -> Typechecker {
                 if let Some(info) = tc.structs.get(&name) {
                     debug_assert_eq!(args.len(), info.generics.len());
 
+                    // this struct is not generic (already instanced)
                     if info.generics.is_empty() {
                         tc.structs_instances.insert(id, info.clone());
                         continue;
@@ -1381,8 +1438,8 @@ pub fn typecheck(ast: &mut Ast) -> Typechecker {
         }
     }
 
-    println!("{:?}", tc.funcs_instances);
-    println!("{:?}", tc.structs_instances);
+    println!("{:#?}", tc.funcs_instances);
+    println!("{:#?}", tc.structs_instances);
 
     tc
 }

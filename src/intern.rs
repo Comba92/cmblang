@@ -9,25 +9,38 @@ fn hash<T: hash::Hash>(val: &T) -> u64 {
 
 #[derive(Default, Debug)]
 pub struct StringInterner {
+    id_counter: u32, // needed to add fake strings
     hash_to_id: HashMap<u64, u32>,
     id_to_value: Vec<(usize, usize)>,
     buf: String,
 }
 
 impl StringInterner {
+    fn new_id(&mut self) -> u32 {
+        self.id_counter += 1;
+        self.id_counter - 1
+    }
+
     pub fn add(&mut self, val: &str) -> u32 {
         let hash = hash(&val);
         if let Some(id) = self.hash_to_id.get(&hash) {
             return *id;
         }
 
-        let id = self.id_to_value.len() as u32;
+        // let id = self.id_to_value.len() as u32;
+        let id = self.new_id();
         self.hash_to_id.insert(hash, id);
 
         let start = self.buf.len();
         self.id_to_value.push((start, start + val.len()));
 
         self.buf.push_str(val);
+        id
+    }
+
+    pub fn add_empty(&mut self) -> u32 {
+        let id = self.new_id();
+        self.id_to_value.push((0,0));
         id
     }
 

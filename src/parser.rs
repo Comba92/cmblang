@@ -10,6 +10,8 @@ pub type Id = u32;
 pub struct ExprId(pub Id);
 #[derive(Debug, Clone, Copy)]
 pub struct StmtId(pub Id);
+#[derive(Debug, Clone, Copy)]
+pub struct TopStmtId(pub Id);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct IdentId(pub Id);
 #[derive(Debug, Clone, Copy)]
@@ -23,11 +25,19 @@ pub struct Block {
     // pub start: StmtId,
     // pub end: StmtId,
     pub list: List<StmtId>,
-    pub last: Option<StmtId>,
+    pub ret: Option<ExprId>,
 }
 impl Block {
-    pub fn iter_all(&self) -> impl Iterator<Item = &StmtId> {
-        self.list.iter().chain(&self.last)
+    // pub fn iter_all(&self) -> impl Iterator<Item = &StmtId> {
+    //     self.list.iter().chain(&self.last)
+    // }
+
+    pub fn iter(&self) -> impl Iterator<Item = &StmtId> {
+        self.list.iter()
+    }
+
+    pub fn iter_skip_last(&self) -> impl Iterator<Item = &StmtId> {
+        self.list.iter().rev().skip(1).rev()
     }
 }
 
@@ -43,8 +53,11 @@ pub enum Expr {
     StructLiteral(IdentId, List<(IdentId, ExprId)>),
 
     Variable(IdentId),
-    // Break,
-    // Continue,
+    Assign {
+        lhs: ExprId,
+        rhs: ExprId
+    },
+
     Grouping(ExprId),
     Unary {
         op: TokenKind,
@@ -94,7 +107,11 @@ pub enum Expr {
 }
 impl Expr {
     pub fn is_block_expr(&self) -> bool {
-        matches!(self, Expr::IfElse { .. } | Expr::Block(_))
+        matches!(self, Expr::IfElse { .. } | Expr::While { .. } | Expr::Block(_))
+    }
+
+    pub fn is_assignable(&self) -> bool {
+        matches!(self, Expr::Variable(_) | Expr::Indexing { .. } | Expr::Member { .. })
     }
 }
 
@@ -121,7 +138,7 @@ pub enum TyAnnot {
 pub struct VarContent {
     pub name: IdentId,
     pub ty: Option<TyAnnotId>,
-    pub rhs: ExprId, // TODO: do we want optional definition?
+    pub rhs: Option<ExprId>,
 }
 
 #[derive(Debug, Clone)]
@@ -143,12 +160,17 @@ pub struct StructContent {
 #[derive(Debug, Clone)]
 pub enum Stmt {
     VarDecl(VarContent),
-    FuncDecl(FuncContent),
-    StructDecl(StructContent),
     Expr(ExprId),
     Return(ExprId),
     Break,
     Continue,
+}
+
+#[derive(Debug, Clone)]
+pub enum TopStmt {
+    VarDecl(VarContent), // TODO: should globals always be annotated? should they not be initialized with expression?
+    FuncDecl(FuncContent),
+    StructDecl(StructContent),
 }
 
 #[derive(Debug)]
@@ -212,35 +234,28 @@ type ParseResult<T> = Result<T, ParseError>;
 #[derive(Default)]
 pub struct Parser {
     pub errors: Vec<ParseError>,
-
-    pub idents: StringInterner,
-    pub exprs: Vec<Spanned<Expr>>,
-    pub stmts: Vec<Spanned<Stmt>>,
-    pub types: Vec<Spanned<TyAnnot>>,
-    pub global_stmts: Vec<StmtId>,
+    pub ast: Ast,
 }
 
 impl Parser {
     fn add_ident(&mut self, c: &ParseCursor, start: Token) -> IdentId {
-        IdentId(self.idents.add(c.lex.str_from_tok(start)))
+        self.ast.add_ident(c.lex.str_from_tok(start))
     }
 
     fn add_ty_annot(&mut self, ty: TyAnnot, c: &ParseCursor, start: Token) -> TyAnnotId {
-        let id = self.types.len();
-        self.types.push((ty, c.span(start)));
-        TyAnnotId(id as Id)
+        self.ast.add_ty_annot(ty, c.span(start))
     }
 
     fn add_stmt(&mut self, stmt: Stmt, c: &ParseCursor, start: Token) -> StmtId {
-        let id = self.stmts.len();
-        self.stmts.push((stmt, c.span(start)));
-        StmtId(id as Id)
+        self.ast.add_stmt(stmt, c.span(start))
+    }
+
+    fn add_top_stmt(&mut self, stmt: TopStmt, c: &ParseCursor, start: Token) -> TopStmtId {
+        self.ast.add_top_stmt(stmt, c.span(start))
     }
 
     fn add_expr(&mut self, expr: Expr, c: &ParseCursor, start: Token) -> ExprId {
-        let id = self.exprs.len();
-        self.exprs.push((expr, c.span(start)));
-        ExprId(id as Id)
+        self.ast.add_expr(expr, c.span(start))
     }
 
     fn add_err(&mut self, _c: &mut ParseCursor, e: ParseError) {
@@ -460,6 +475,7 @@ impl Parser {
                 c.advance();
 
                 if c.eat(TokenKind::Question).is_some() {
+                    // ternary operator
                     let first = self.parse_expr(c, 0)?;
                     c.expect(
                         TokenKind::Colon,
@@ -477,12 +493,10 @@ impl Parser {
                         c,
                         start,
                     );
-                // } else if c.eat(TokenKind::Equal).is_some() {
-                //     // TODO: not sure about this. this permits to chain multiple assignments
-                //     // assignment should probably just be a statement
-                //     // check if lhs is assignable is done at typechecking level
-                //     let rhs = self.parse_expr(c, 0)?;
-                //     lhs = self.add_expr(Expr::Assign { lhs, rhs }, c, tok);
+                } else if c.eat(TokenKind::Equal).is_some() {
+                    // check if lhs is assignable is done at typechecking level
+                    let rhs = self.parse_expr(c, 0)?;
+                    lhs = self.add_expr(Expr::Assign { lhs, rhs }, c, start);
                 } else {
                     let rhs = self.parse_expr(c, right_lvl)?;
 
@@ -663,9 +677,14 @@ impl Parser {
             return Err(err_tok(ParseErrorKind::UnclosedBlock, start_tok));
         }
 
-        let last = list.pop();
+        // let last = list.pop();
+        let last = list.last().and_then(|x| match self.ast.get_stmt(*x) {
+            Stmt::Expr(e) => Some(*e),
+            _ => None
+        });
+
         // let end = StmtId(self.stmts.len() as Id);
-        Ok(Block { list: list.into(), last })
+        Ok(Block { list: list.into(), ret: last })
     }
 
     fn parse_expr_block<S: Into<String>, M: FnOnce() -> S>(
@@ -679,7 +698,7 @@ impl Parser {
         Ok(self.add_expr(Expr::Block(block), c, start))
     }
 
-    fn parse_var_decl(&mut self, c: &mut ParseCursor, start: Token) -> ParseResult<StmtId> {
+    fn parse_var_decl(&mut self, c: &mut ParseCursor) -> ParseResult<VarContent> {
         let name = self.parse_ident(c, INNER_ANCHORS, "let token")?;
 
         let ty = if c.eat(TokenKind::Colon).is_some() {
@@ -688,28 +707,24 @@ impl Parser {
             None
         };
 
-        c.expect(
-            TokenKind::Equal,
-            INNER_ANCHORS,
-            || "variable declaration identifier",
-        )?;
+        let rhs = if c.eat(TokenKind::Equal).is_some() {
+            Some(self.parse_expr(c, 0)?)
+        } else {
+            None
+        };
 
-        let expr = self.parse_expr(c, 0)?;
-
-        let stmt = Stmt::VarDecl(VarContent {
+        Ok(VarContent {
             name,
             ty,
-            rhs: expr,
-        });
-
-        Ok(self.add_stmt(stmt, c, start))
+            rhs,
+        })
     }
 
     fn parse_stmt(&mut self, c: &mut ParseCursor) -> ParseResult<StmtId> {
         let start = c.advance();
 
-        let id = match start.kind {
-            TokenKind::Let => self.parse_var_decl(c, start)?,
+        let res = match start.kind {
+            TokenKind::Let => Stmt::VarDecl(self.parse_var_decl(c)?),
 
             TokenKind::Return => {
                 let expr = if c.peek().kind == TokenKind::Semicolon {
@@ -718,13 +733,31 @@ impl Parser {
                     self.parse_expr(c, 0)?
                 };
 
-                self.add_stmt(Stmt::Return(expr), c, start)
+                Stmt::Return(expr)
             }
 
-            TokenKind::Continue => self.add_stmt(Stmt::Continue, c, start),
+            TokenKind::Continue => Stmt::Continue,
+            TokenKind::Break => Stmt::Break,
 
-            TokenKind::Break => self.add_stmt(Stmt::Break, c, start),
+            TokenKind::Invalid => return Err(err_tok(ParseErrorKind::InvalidCharacter, start)),
+            TokenKind::Eof => return Err(err_tok(ParseErrorKind::ReachedEof, start)),
 
+            _ => {
+                // try to parse expression
+                c.undo();
+                let expr = self.parse_expr(c, 0)?;
+                Stmt::Expr(expr)
+            }
+        };
+
+        Ok(self.add_stmt(res, c, start))
+    }
+
+    fn parse_top_stmt(&mut self, c: &mut ParseCursor) -> ParseResult<TopStmtId> {
+        let start = c.advance();
+
+        let res = match start.kind {
+            TokenKind::Let => TopStmt::VarDecl(self.parse_var_decl(c)?),
             TokenKind::Fn => {
                 let name_tok = c.expect(TokenKind::Ident, FNDECL_ANCHORS, || "fn token")?;
                 let name = self.add_ident(c, name_tok);
@@ -776,17 +809,13 @@ impl Parser {
                 )?;
                 let code = self.parse_block(c)?;
 
-                self.add_stmt(
-                    Stmt::FuncDecl(FuncContent {
-                        name,
-                        generics,
-                        params,
-                        ret,
-                        code,
-                    }),
-                    c,
-                    start,
-                )
+                TopStmt::FuncDecl(FuncContent {
+                    name,
+                    generics,
+                    params,
+                    ret,
+                    code,
+                })
             }
 
             TokenKind::Struct => {
@@ -824,29 +853,20 @@ impl Parser {
                 // we sort the fields because literals might list them in any order
                 // fields.sort_by_key(|f| f.0);
 
-                self.add_stmt(
-                    Stmt::StructDecl(StructContent {
-                        name,
-                        generics,
-                        fields,
-                    }),
-                    c,
-                    start,
-                )
+                TopStmt::StructDecl(StructContent {
+                    name,
+                    generics,
+                    fields,
+                })
             }
 
-            TokenKind::Invalid => return Err(err_tok(ParseErrorKind::InvalidCharacter, start)),
             TokenKind::Eof => return Err(err_tok(ParseErrorKind::ReachedEof, start)),
+            TokenKind::Invalid => return Err(err_tok(ParseErrorKind::InvalidCharacter, start)),
 
-            _ => {
-                // try to parse expression
-                c.undo();
-                let expr = self.parse_expr(c, 0)?;
-                self.add_stmt(Stmt::Expr(expr), c, start)
-            }
+            _ => return Err(err_tok(ParseErrorKind::InvalidStmt, start)),
         };
 
-        Ok(id)
+        Ok(self.add_top_stmt(res, c, start))
     }
 }
 
@@ -891,7 +911,7 @@ impl<'a> ParseCursor<'a> {
         }
     }
 
-    fn span(&self, start_tok: Token) -> Span {
+    pub fn span(&self, start_tok: Token) -> Span {
         start_tok.to_span().merge(&self.peek().to_span())
     }
 
@@ -968,7 +988,7 @@ pub fn parse(lex: &Lexer) -> Parser {
     let mut c = ParseCursor::new(lex);
 
     while c.has_some() {
-        match p.parse_stmt(&mut c).and_then(|stmt_id| {
+        match p.parse_top_stmt(&mut c).and_then(|stmt_id| {
             // if we have an closing brace, ignore the trailing semicolon;
             // otherwise, expect it
             // TODO: wouldnt it be a lot better if we allowed empty statements...?
@@ -980,7 +1000,7 @@ pub fn parse(lex: &Lexer) -> Parser {
             }
             Ok(stmt_id)
         }) {
-            Ok(id) => p.global_stmts.push(id),
+            Ok(_) => {},
             Err(e) => {
                 p.add_err(&mut c, e);
                 c.recover(TOPLVL_ANCHORS);
